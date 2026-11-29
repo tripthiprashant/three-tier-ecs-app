@@ -19,6 +19,7 @@ jobs:
 
     steps:
       - name: Validate Confirmation
+        shell: bash
         run: |
           if [ "${{ github.event.inputs.confirm }}" != "APPLY" ]; then
             echo "::error::Confirmation failed. Please type APPLY to proceed."
@@ -31,7 +32,10 @@ jobs:
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: 1.6.0
+          terraform_version: "1.17.1"
+
+      - name: Verify Terraform Version
+        run: terraform version
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -68,7 +72,7 @@ jobs:
       - name: Display Deployment Information
         working-directory: terraform
         run: |
-          echo "✓ Infrastructure deployment completed!"
+          echo "Infrastructure deployment completed!"
           echo ""
           terraform output deployment_instructions
 
@@ -76,4 +80,3 @@ jobs:
         if: failure()
         run: |
           echo "::error::Terraform apply failed. Please check the logs above."
-          exit 1
