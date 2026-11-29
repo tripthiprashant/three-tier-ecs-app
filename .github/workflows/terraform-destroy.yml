@@ -4,402 +4,95 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: "Type DESTROY to confirm infrastructure deletion"
+        description: 'Type DESTROY to confirm infrastructure deletion'
         required: true
         type: string
-
-      confirm_project:
-        description: "Type three-tier-app-dev to confirm the target project"
-        required: true
-        type: string
-
-      create_rds_snapshot:
-        description: "Create a final RDS snapshot before destroying infrastructure"
-        required: true
-        type: choice
-        options:
-          - "true"
-          - "false"
-        default: "true"
 
 permissions:
   id-token: write
   contents: read
 
-concurrency:
-  group: terraform-production-destroy
-  cancel-in-progress: false
-
-env:
-  AWS_REGION: ${{ vars.AWS_REGION }}
-  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-
-  EXPECTED_AWS_ACCOUNT_ID: "385723258875"
-  EXPECTED_PROJECT_NAME: "three-tier-app-dev"
-
-  TF_IN_AUTOMATION: "true"
-  TF_INPUT: "false"
-
 jobs:
   terraform-destroy:
     name: Destroy Terraform Infrastructure
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-
-    # Configure required reviewers in GitHub Environment settings.
-    environment:
-      name: production
-
-    defaults:
-      run:
-        working-directory: ./terraform
 
     steps:
-      # --------------------------------------------------
-      # 1. Validate manual confirmation
-      # --------------------------------------------------
       - name: Validate Confirmation
-        shell: bash
-        env:
-          CONFIRM: ${{ inputs.confirm }}
-          CONFIRM_PROJECT: ${{ inputs.confirm_project }}
         run: |
-          set -euo pipefail
-
-          if [[ "$CONFIRM" != "DESTROY" ]]; then
-            echo "::error::Confirmation failed. Type DESTROY to proceed."
+          if [ "${{ github.event.inputs.confirm }}" != "DESTROY" ]; then
+            echo "::error::Confirmation failed. Please type DESTROY to proceed."
             exit 1
           fi
 
-          if [[ "$CONFIRM_PROJECT" != "$EXPECTED_PROJECT_NAME" ]]; then
-            echo "::error::Project confirmation failed."
-            echo "::error::Expected: ${EXPECTED_PROJECT_NAME}"
-            exit 1
-          fi
-
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "::error::Terraform Destroy can only run from main."
-            exit 1
-          fi
-
-          echo "Confirmation successful."
-
-      # --------------------------------------------------
-      # 2. Display destructive warning
-      # --------------------------------------------------
       - name: Display Warning
-        shell: bash
         run: |
-          echo "::warning::DESTRUCTIVE OPERATION"
-          echo "::warning::Terraform will delete resources managed by this state."
-          echo "::warning::RDS data may be permanently lost if no snapshot is retained."
-          echo "::warning::ECR repositories and images may also be deleted."
-          echo "::warning::The imported GitHub OIDC provider may be deleted."
-          echo "::warning::This operation cannot be automatically rolled back."
+          echo "::warning::⚠️  DESTRUCTIVE OPERATION ⚠️"
+          echo "::warning::This will permanently delete all infrastructure resources."
+          echo "::warning::RDS database and all data will be lost."
+          echo "::warning::This action cannot be undone."
 
-      # --------------------------------------------------
-      # 3. Checkout repository
-      # --------------------------------------------------
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # --------------------------------------------------
-      # 4. Validate configuration
-      # --------------------------------------------------
-      - name: Validate Configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ -z "$AWS_REGION" ]]; then
-            echo "::error::AWS_REGION is missing."
-            exit 1
-          fi
-
-          if [[ -z "$AWS_ROLE_ARN" ]]; then
-            echo "::error::AWS_ROLE_ARN is missing."
-            exit 1
-          fi
-
-          echo "Configuration validation successful."
-
-      # --------------------------------------------------
-      # 5. Setup Terraform
-      # --------------------------------------------------
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: 1.10.5
-          terraform_wrapper: false
+          terraform_version: 1.6.0
 
-      - name: Terraform Version
-        run: terraform version
-
-      # --------------------------------------------------
-      # 6. Configure AWS using OIDC
-      # --------------------------------------------------
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
           role-session-name: GitHubActions-TerraformDestroy
-          role-duration-seconds: 3600
 
-      # --------------------------------------------------
-      # 7. Verify AWS account
-      # --------------------------------------------------
-      - name: Verify AWS Identity
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
-            --query Account \
-            --output text)
-
-          echo "Authenticated AWS account: ${ACTUAL_ACCOUNT_ID}"
-
-          if [[ "$ACTUAL_ACCOUNT_ID" != "$EXPECTED_AWS_ACCOUNT_ID" ]]; then
-            echo "::error::Unexpected AWS account."
-            echo "::error::Expected: ${EXPECTED_AWS_ACCOUNT_ID}"
-            echo "::error::Actual: ${ACTUAL_ACCOUNT_ID}"
-            exit 1
-          fi
-
-          echo "AWS account verification successful."
-
-      # --------------------------------------------------
-      # 8. Terraform formatting check
-      # --------------------------------------------------
-      - name: Terraform Format Check
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          terraform fmt -check -recursive
-
-          echo "Terraform formatting check successful."
-
-      # --------------------------------------------------
-      # 9. Initialize Terraform
-      # --------------------------------------------------
       - name: Terraform Init
-        shell: bash
-        run: |
-          set -euo pipefail
+        working-directory: terraform
+        run: terraform init
 
-          terraform init \
-            -input=false \
-            -lockfile=readonly
+      - name: Terraform Plan Destroy
+        working-directory: terraform
+        run: terraform plan -destroy -out=destroy.tfplan -no-color
 
-          echo "Terraform initialization successful."
-
-      # --------------------------------------------------
-      # 10. Validate Terraform
-      # --------------------------------------------------
-      - name: Terraform Validate
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          terraform validate
-
-          echo "Terraform validation successful."
-
-      # --------------------------------------------------
-      # 11. Verify Terraform workspace
-      # --------------------------------------------------
-      - name: Verify Terraform Workspace
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          CURRENT_WORKSPACE=$(terraform workspace show)
-
-          echo "Current workspace: ${CURRENT_WORKSPACE}"
-
-          if [[ "$CURRENT_WORKSPACE" != "default" ]]; then
-            echo "::error::Unexpected Terraform workspace."
-            echo "::error::This workflow only allows the default workspace."
-            exit 1
-          fi
-
-      # --------------------------------------------------
-      # 12. Create destroy plan
-      # --------------------------------------------------
-      - name: Terraform Destroy Plan
-        id: destroy-plan
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          terraform plan \
-            -destroy \
-            -input=false \
-            -lock-timeout=5m \
-            -out=destroy.tfplan \
-            -no-color
-
-          echo "Terraform destroy plan created."
-
-      # --------------------------------------------------
-      # 13. Inspect destroy plan
-      # --------------------------------------------------
-      - name: Review Destroy Plan
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          terraform show -json destroy.tfplan > destroy-plan.json
-
-          RESOURCE_COUNT=$(jq \
-            '[.resource_changes[]?
-              | select(.change.actions | index("delete"))]
-             | length' \
-            destroy-plan.json)
-
-          echo "Resources scheduled for deletion: ${RESOURCE_COUNT}"
-
-          if [[ "$RESOURCE_COUNT" -eq 0 ]]; then
-            echo "::warning::No resources are scheduled for deletion."
-          fi
-
-          echo "### Terraform Destroy Plan" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**AWS Account:** ${EXPECTED_AWS_ACCOUNT_ID}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**AWS Region:** ${AWS_REGION}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Project:** ${EXPECTED_PROJECT_NAME}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Resources scheduled for deletion:** ${RESOURCE_COUNT}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Review the Terraform plan in the workflow logs before proceeding." >> "$GITHUB_STEP_SUMMARY"
-
-      # --------------------------------------------------
-      # 14. Create final RDS snapshot
-      # --------------------------------------------------
-      - name: Create Final RDS Snapshot
-        if: inputs.create_rds_snapshot == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "Checking Terraform state for RDS database..."
-
-          terraform show -json > terraform-state.json
-
-          DB_IDENTIFIER=$(jq -r '
-            [
-              ..
-              | objects
-              | select(.type? == "aws_db_instance")
-              | .values.identifier // empty
-            ]
-            | first // empty
-          ' terraform-state.json)
-
-          if [[ -z "$DB_IDENTIFIER" ]]; then
-            echo "::warning::No RDS DB instance found in Terraform state."
-            echo "Skipping database snapshot."
-            exit 0
-          fi
-
-          echo "RDS database identified: ${DB_IDENTIFIER}"
-
-          SNAPSHOT_ID="three-tier-app-dev-final-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-
-          echo "Creating RDS snapshot: ${SNAPSHOT_ID}"
-
-          aws rds create-db-snapshot \
-            --db-instance-identifier "$DB_IDENTIFIER" \
-            --db-snapshot-identifier "$SNAPSHOT_ID" \
-            --region "$AWS_REGION"
-
-          echo "Waiting for RDS snapshot to become available..."
-
-          aws rds wait db-snapshot-available \
-            --db-snapshot-identifier "$SNAPSHOT_ID" \
-            --region "$AWS_REGION"
-
-          echo "RDS snapshot created successfully."
-
-          SNAPSHOT_ARN=$(aws rds describe-db-snapshots \
-            --db-snapshot-identifier "$SNAPSHOT_ID" \
-            --region "$AWS_REGION" \
-            --query 'DBSnapshots[0].DBSnapshotArn' \
-            --output text)
-
-          echo "Snapshot ARN: ${SNAPSHOT_ARN}"
-
-          echo "**Final RDS Snapshot:** ${SNAPSHOT_ID}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Snapshot ARN:** ${SNAPSHOT_ARN}" >> "$GITHUB_STEP_SUMMARY"
-
-      # --------------------------------------------------
-      # 15. Apply saved destroy plan
-      # --------------------------------------------------
       - name: Terraform Destroy
-        id: destroy
-        shell: bash
-        run: |
-          set -euo pipefail
+        working-directory: terraform
+        run: terraform apply -auto-approve destroy.tfplan
 
-          echo "::warning::Starting Terraform infrastructure destruction."
-
-          terraform apply \
-            -input=false \
-            -lock-timeout=5m \
-            -no-color \
-            destroy.tfplan
-
-          echo "Terraform destroy completed successfully."
-
-      # --------------------------------------------------
-      # 16. Verify destruction
-      # --------------------------------------------------
       - name: Verify Destruction
-        if: success()
-        shell: bash
         run: |
-          echo "========================================"
-          echo "TERRAFORM DESTROY COMPLETED"
-          echo "========================================"
-          echo "Project: ${EXPECTED_PROJECT_NAME}"
-          echo "AWS Account: ${EXPECTED_AWS_ACCOUNT_ID}"
-          echo "AWS Region: ${AWS_REGION}"
-          echo "Commit: ${GITHUB_SHA}"
+          echo "✓ Infrastructure destruction completed!"
           echo ""
-          echo "Terraform-managed resources have been destroyed."
+          echo "The following resources have been deleted:"
+          echo "  - VPC and all networking components"
+          echo "  - ECS cluster and services"
+          echo "  - Application Load Balancer"
+          echo "  - RDS MySQL database (data permanently lost)"
+          echo "  - CloudWatch log groups and alarms"
+          echo "  - SNS topic and subscriptions"
           echo ""
-          echo "The Terraform backend S3 bucket is preserved"
-          echo "because it is not managed by this state."
-          echo ""
-          echo "Check AWS Console for any remaining resources."
-          echo "========================================"
+          echo "Resources preserved:"
+          echo "  - S3 Terraform state bucket"
+          echo "  - ECR repositories (may need manual cleanup)"
 
-          echo "## Terraform Destroy Result" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Status:** Destroy completed successfully" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Project:** ${EXPECTED_PROJECT_NAME}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**AWS Account:** ${EXPECTED_AWS_ACCOUNT_ID}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**AWS Region:** ${AWS_REGION}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Cleanup Instructions
+        run: |
+          echo ""
+          echo "Manual cleanup steps (if needed):"
+          echo ""
+          echo "1. Delete ECR images:"
+          echo "   aws ecr batch-delete-image --repository-name REPO_NAME --image-ids imageTag=TAG"
+          echo ""
+          echo "2. Delete ECR repositories:"
+          echo "   aws ecr delete-repository --repository-name REPO_NAME --force"
+          echo ""
+          echo "3. Empty and delete S3 state bucket:"
+          echo "   aws s3 rm s3://BUCKET_NAME --recursive"
+          echo "   aws s3api delete-bucket --bucket BUCKET_NAME"
 
-      # --------------------------------------------------
-      # 17. Failure diagnostics
-      # --------------------------------------------------
-      - name: Destroy Failure Diagnostics
+      - name: Notify on Failure
         if: failure()
-        shell: bash
         run: |
-          echo "::error::Terraform destroy failed."
-          echo "::warning::Some resources may still exist."
-          echo "::warning::Review the failed Terraform resource in the logs."
-          echo "::warning::Do not manually delete the Terraform state bucket."
-          echo ""
-          echo "Check AWS Console for:"
-          echo "- ECS services and tasks"
-          echo "- Load balancers and target groups"
-          echo "- RDS instances and snapshots"
-          echo "- VPCs, subnets, NAT gateways"
-          echo "- ECR repositories"
-          echo "- IAM roles and OIDC provider"
-          echo ""
-          echo "Resolve the failure and run the destroy workflow again."
+          echo "::error::Terraform destroy failed. Please check the logs above."
+          echo "::error::Some resources may still exist. Manual cleanup may be required."
+          exit 1

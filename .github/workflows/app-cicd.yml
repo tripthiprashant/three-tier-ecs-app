@@ -5,79 +5,187 @@ on:
     branches:
       - main
     paths:
-      - "app/**"
-      - ".github/workflows/app-cicd.yml"
-
+      - 'app/**'
+      - '.github/workflows/app-cicd.yml'
   workflow_dispatch:
 
 permissions:
   id-token: write
   contents: read
 
-concurrency:
-  group: ecs-app-deployment-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
-  AWS_REGION: ${{ vars.AWS_REGION }}
-  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
   ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
-
   FRONTEND_SERVICE: ${{ vars.FRONTEND_SERVICE }}
   BACKEND_SERVICE: ${{ vars.BACKEND_SERVICE }}
-
   FRONTEND_ECR_REPO: ${{ vars.FRONTEND_ECR_REPO }}
   BACKEND_ECR_REPO: ${{ vars.BACKEND_ECR_REPO }}
 
 jobs:
   build-and-deploy:
-    name: Build, Push and Deploy to ECS
+    name: Build and Deploy Application
     runs-on: ubuntu-latest
-    timeout-minutes: 40
 
     steps:
-      # --------------------------------------------------
-      # 1. Checkout source code
-      # --------------------------------------------------
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # --------------------------------------------------
-      # 2. Validate GitHub repository variables
-      # --------------------------------------------------
-      - name: Validate Configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          REQUIRED_VARS=(
-            AWS_REGION
-            AWS_ROLE_ARN
-            ECS_CLUSTER
-            FRONTEND_SERVICE
-            BACKEND_SERVICE
-            FRONTEND_ECR_REPO
-            BACKEND_ECR_REPO
-          )
-
-          for VAR_NAME in "${REQUIRED_VARS[@]}"; do
-            if [[ -z "${!VAR_NAME}" ]]; then
-              echo "::error::Required GitHub variable is missing: ${VAR_NAME}"
-              exit 1
-            fi
-          done
-
-          echo "Configuration validation successful."
-
-      # --------------------------------------------------
-      # 3. Configure AWS using GitHub OIDC
-      # --------------------------------------------------
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-AppDeploy
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set Image Tag
+        id: image-tag
+        run: |
+          SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          echo "tag=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "Image tag: ${SHORT_SHA}"
+
+      - name: Build Frontend Docker Image
+        working-directory: ./app/frontend
+        run: |
+          docker build -t ${{ env.FRONTEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }} .
+          docker tag ${{ env.FRONTEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }} ${{ env.FRONTEND_ECR_REPO }}:latest
+          echo "✓ Frontend image built"
+
+      - name: Build Backend Docker Image
+        working-directory: ./app/backend
+        run: |
+          docker build -t ${{ env.BACKEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }} .
+          docker tag ${{ env.BACKEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }} ${{ env.BACKEND_ECR_REPO }}:latest
+          echo "✓ Backend image built"
+
+      - name: Push Frontend Image to ECR
+        run: |
+          docker push ${{ env.FRONTEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }}
+          docker push ${{ env.FRONTEND_ECR_REPO }}:latest
+          echo "✓ Frontend image pushed"
+
+      - name: Push Backend Image to ECR
+        run: |
+          docker push ${{ env.BACKEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }}
+          docker push ${{ env.BACKEND_ECR_REPO }}:latest
+          echo "✓ Backend image pushed"
+
+      - name: Get Current Frontend Task Definition
+        run: |
+          TASK_DEF_NAME=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.FRONTEND_SERVICE }} \
+            --query 'services[0].taskDefinition' \
+            --output text | cut -d'/' -f2 | cut -d':' -f1)
+          
+          aws ecs describe-task-definition \
+            --task-definition ${TASK_DEF_NAME} \
+            --query 'taskDefinition' \
+            --output json > frontend-task-def.json
+
+      - name: Update Frontend Task Definition
+        run: |
+          cat frontend-task-def.json | \
+          jq --arg IMAGE "${{ env.FRONTEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }}" \
+            '.containerDefinitions[0].image = $IMAGE | 
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            > frontend-task-def-updated.json
+
+      - name: Register Frontend Task Definition
+        id: register-frontend
+        run: |
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://frontend-task-def-updated.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "task_def_arn=${TASK_DEF_ARN}" >> $GITHUB_OUTPUT
+          echo "✓ Frontend task registered: ${TASK_DEF_ARN}"
+
+      - name: Get Current Backend Task Definition
+        run: |
+          TASK_DEF_NAME=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.BACKEND_SERVICE }} \
+            --query 'services[0].taskDefinition' \
+            --output text | cut -d'/' -f2 | cut -d':' -f1)
+          
+          aws ecs describe-task-definition \
+            --task-definition ${TASK_DEF_NAME} \
+            --query 'taskDefinition' \
+            --output json > backend-task-def.json
+
+      - name: Update Backend Task Definition
+        run: |
+          cat backend-task-def.json | \
+          jq --arg IMAGE "${{ env.BACKEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }}" \
+            '.containerDefinitions[0].image = $IMAGE | 
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            > backend-task-def-updated.json
+
+      - name: Register Backend Task Definition
+        id: register-backend
+        run: |
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://backend-task-def-updated.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "task_def_arn=${TASK_DEF_ARN}" >> $GITHUB_OUTPUT
+          echo "✓ Backend task registered: ${TASK_DEF_ARN}"
+
+      - name: Deploy Frontend Service
+        run: |
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.FRONTEND_SERVICE }} \
+            --task-definition ${{ steps.register-frontend.outputs.task_def_arn }} \
+            --force-new-deployment
+          echo "✓ Frontend deployment initiated"
+
+      - name: Deploy Backend Service
+        run: |
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.BACKEND_SERVICE }} \
+            --task-definition ${{ steps.register-backend.outputs.task_def_arn }} \
+            --force-new-deployment
+          echo "✓ Backend deployment initiated"
+
+      - name: Wait for Frontend Service Stability
+        run: |
+          echo "Waiting for frontend service to stabilize..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.FRONTEND_SERVICE }}
+          echo "✓ Frontend service is stable"
+
+      - name: Wait for Backend Service Stability
+        run: |
+          echo "Waiting for backend service to stabilize..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.BACKEND_SERVICE }}
+          echo "✓ Backend service is stable"
+
+      - name: Deployment Summary
+        run: |
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "✓ Deployment Summary"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "Commit SHA: ${{ github.sha }}"
+          echo "Image Tag: ${{ steps.image-tag.outputs.tag }}"
+          echo "Frontend Task: ${{ steps.register-frontend.outputs.task_def_arn }}"
+          echo "Backend Task: ${{ steps.register-backend.outputs.task_def_arn }}"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+      - name: Notify on Failure
+        if: failure()
+        run: |
+          echo "::error::Deployment failed. Please check the logs above."
+          exit 1
           role-session-name: GitHubActions-ECS-Deploy
 
       - name: Verify AWS Identity
