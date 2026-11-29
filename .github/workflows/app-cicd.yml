@@ -1,0 +1,508 @@
+name: Application CI/CD
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - ".github/workflows/app-cicd.yml"
+
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: ecs-app-deployment-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+
+  ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+
+  FRONTEND_SERVICE: ${{ vars.FRONTEND_SERVICE }}
+  BACKEND_SERVICE: ${{ vars.BACKEND_SERVICE }}
+
+  FRONTEND_ECR_REPO: ${{ vars.FRONTEND_ECR_REPO }}
+  BACKEND_ECR_REPO: ${{ vars.BACKEND_ECR_REPO }}
+
+jobs:
+  build-and-deploy:
+    name: Build, Push and Deploy to ECS
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      # --------------------------------------------------
+      # 1. Checkout source code
+      # --------------------------------------------------
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # 2. Validate GitHub repository variables
+      # --------------------------------------------------
+      - name: Validate Configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REQUIRED_VARS=(
+            AWS_REGION
+            AWS_ROLE_ARN
+            ECS_CLUSTER
+            FRONTEND_SERVICE
+            BACKEND_SERVICE
+            FRONTEND_ECR_REPO
+            BACKEND_ECR_REPO
+          )
+
+          for VAR_NAME in "${REQUIRED_VARS[@]}"; do
+            if [[ -z "${!VAR_NAME}" ]]; then
+              echo "::error::Required GitHub variable is missing: ${VAR_NAME}"
+              exit 1
+            fi
+          done
+
+          echo "Configuration validation successful."
+
+      # --------------------------------------------------
+      # 3. Configure AWS using GitHub OIDC
+      # --------------------------------------------------
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-ECS-Deploy
+
+      - name: Verify AWS Identity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws sts get-caller-identity
+
+      # --------------------------------------------------
+      # 4. Login to Amazon ECR
+      # --------------------------------------------------
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # --------------------------------------------------
+      # 5. Configure Docker Buildx
+      # --------------------------------------------------
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # --------------------------------------------------
+      # 6. Generate immutable image tag
+      # --------------------------------------------------
+      - name: Generate Image Tag
+        id: image-tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE_TAG="${GITHUB_SHA}"
+
+          echo "tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+          echo "Using image tag: ${IMAGE_TAG}"
+
+      # --------------------------------------------------
+      # 7. Build and push frontend image
+      # --------------------------------------------------
+      - name: Build and Push Frontend Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app/frontend
+          file: ./app/frontend/Dockerfile
+          push: true
+
+          tags: |
+            ${{ env.FRONTEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }}
+            ${{ env.FRONTEND_ECR_REPO }}:latest
+
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      # --------------------------------------------------
+      # 8. Build and push backend image
+      # --------------------------------------------------
+      - name: Build and Push Backend Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app/backend
+          file: ./app/backend/Dockerfile
+          push: true
+
+          tags: |
+            ${{ env.BACKEND_ECR_REPO }}:${{ steps.image-tag.outputs.tag }}
+            ${{ env.BACKEND_ECR_REPO }}:latest
+
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      # --------------------------------------------------
+      # 9. Get current frontend task definition
+      # --------------------------------------------------
+      - name: Get Frontend Task Definition
+        id: frontend-task-def
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$FRONTEND_SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          if [[ -z "$TASK_DEF_ARN" || "$TASK_DEF_ARN" == "None" ]]; then
+            echo "::error::Frontend task definition not found."
+            exit 1
+          fi
+
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_DEF_ARN" \
+            --query 'taskDefinition' \
+            --output json > frontend-task-def.json
+
+          echo "Current frontend task definition:"
+          echo "$TASK_DEF_ARN"
+
+      # --------------------------------------------------
+      # 10. Update frontend task definition image
+      # --------------------------------------------------
+      - name: Update Frontend Task Definition
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="${FRONTEND_ECR_REPO}:${{ steps.image-tag.outputs.tag }}"
+
+          MATCH_COUNT=$(jq \
+            --arg repo "$FRONTEND_ECR_REPO" \
+            '[.containerDefinitions[]
+              | select(.image | (startswith($repo + ":") or startswith($repo + "@")))]
+             | length' \
+            frontend-task-def.json)
+
+          if [[ "$MATCH_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one frontend container image matching the frontend ECR repository."
+            echo "Matched containers: ${MATCH_COUNT}"
+            exit 1
+          fi
+
+          jq \
+            --arg repo "$FRONTEND_ECR_REPO" \
+            --arg image "$IMAGE" \
+            '
+            .containerDefinitions |= map(
+              if (.image | (startswith($repo + ":") or startswith($repo + "@")))
+              then .image = $image
+              else .
+              end
+            )
+            |
+            del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy,
+              .deregisteredAt
+            )
+            ' frontend-task-def.json \
+            > frontend-task-def-updated.json
+
+          echo "Frontend image updated:"
+          echo "$IMAGE"
+
+      # --------------------------------------------------
+      # 11. Register frontend task definition
+      # --------------------------------------------------
+      - name: Register Frontend Task Definition
+        id: register-frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://frontend-task-def-updated.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "task_def_arn=${TASK_DEF_ARN}" >> "$GITHUB_OUTPUT"
+
+          echo "Registered frontend task definition:"
+          echo "$TASK_DEF_ARN"
+
+      # --------------------------------------------------
+      # 12. Get current backend task definition
+      # --------------------------------------------------
+      - name: Get Backend Task Definition
+        id: backend-task-def
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          if [[ -z "$TASK_DEF_ARN" || "$TASK_DEF_ARN" == "None" ]]; then
+            echo "::error::Backend task definition not found."
+            exit 1
+          fi
+
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_DEF_ARN" \
+            --query 'taskDefinition' \
+            --output json > backend-task-def.json
+
+          echo "Current backend task definition:"
+          echo "$TASK_DEF_ARN"
+
+      # --------------------------------------------------
+      # 13. Update backend task definition image
+      # --------------------------------------------------
+      - name: Update Backend Task Definition
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="${BACKEND_ECR_REPO}:${{ steps.image-tag.outputs.tag }}"
+
+          MATCH_COUNT=$(jq \
+            --arg repo "$BACKEND_ECR_REPO" \
+            '[.containerDefinitions[]
+              | select(.image | (startswith($repo + ":") or startswith($repo + "@")))]
+             | length' \
+            backend-task-def.json)
+
+          if [[ "$MATCH_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one backend container image matching the backend ECR repository."
+            echo "Matched containers: ${MATCH_COUNT}"
+            exit 1
+          fi
+
+          jq \
+            --arg repo "$BACKEND_ECR_REPO" \
+            --arg image "$IMAGE" \
+            '
+            .containerDefinitions |= map(
+              if (.image | (startswith($repo + ":") or startswith($repo + "@")))
+              then .image = $image
+              else .
+              end
+            )
+            |
+            del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy,
+              .deregisteredAt
+            )
+            ' backend-task-def.json \
+            > backend-task-def-updated.json
+
+          echo "Backend image updated:"
+          echo "$IMAGE"
+
+      # --------------------------------------------------
+      # 14. Register backend task definition
+      # --------------------------------------------------
+      - name: Register Backend Task Definition
+        id: register-backend
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://backend-task-def-updated.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "task_def_arn=${TASK_DEF_ARN}" >> "$GITHUB_OUTPUT"
+
+          echo "Registered backend task definition:"
+          echo "$TASK_DEF_ARN"
+
+      # --------------------------------------------------
+      # 15. Deploy frontend service
+      # --------------------------------------------------
+      - name: Deploy Frontend Service
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$FRONTEND_SERVICE" \
+            --task-definition "${{ steps.register-frontend.outputs.task_def_arn }}"
+
+          echo "Frontend deployment initiated."
+
+      # --------------------------------------------------
+      # 16. Deploy backend service
+      # --------------------------------------------------
+      - name: Deploy Backend Service
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$BACKEND_SERVICE" \
+            --task-definition "${{ steps.register-backend.outputs.task_def_arn }}"
+
+          echo "Backend deployment initiated."
+
+      # --------------------------------------------------
+      # 17. Wait for frontend stability
+      # --------------------------------------------------
+      - name: Wait for Frontend Stability
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$FRONTEND_SERVICE"
+
+          echo "Frontend service is stable."
+
+      # --------------------------------------------------
+      # 18. Wait for backend stability
+      # --------------------------------------------------
+      - name: Wait for Backend Stability
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE"
+
+          echo "Backend service is stable."
+
+      # --------------------------------------------------
+      # 19. Verify ECS deployments
+      # --------------------------------------------------
+      - name: Verify ECS Deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          verify_service() {
+            SERVICE_NAME="$1"
+
+            aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$SERVICE_NAME" \
+              --output json > service-state.json
+
+            echo "Service status:"
+            aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$SERVICE_NAME" \
+              --query 'services[0].[serviceName,status,runningCount,desiredCount]' \
+              --output table
+
+            jq -e '
+              .services[0] as $service
+              |
+              (
+                $service.status == "ACTIVE"
+                and $service.desiredCount > 0
+                and $service.runningCount == $service.desiredCount
+                and any(
+                  $service.deployments[];
+                  .status == "PRIMARY"
+                  and .rolloutState == "COMPLETED"
+                )
+              )
+            ' service-state.json > /dev/null
+
+            echo "Verified: ${SERVICE_NAME}"
+          }
+
+          verify_service "$FRONTEND_SERVICE"
+          verify_service "$BACKEND_SERVICE"
+
+          echo "Both ECS services are healthy and stable."
+
+      # --------------------------------------------------
+      # 20. Deployment summary
+      # --------------------------------------------------
+      - name: Deployment Summary
+        if: success()
+        shell: bash
+        run: |
+          echo "========================================"
+          echo "APPLICATION DEPLOYMENT SUCCESSFUL"
+          echo "========================================"
+          echo "Commit: $GITHUB_SHA"
+          echo "Image Tag: ${{ steps.image-tag.outputs.tag }}"
+          echo "Frontend Image: $FRONTEND_ECR_REPO:${{ steps.image-tag.outputs.tag }}"
+          echo "Backend Image: $BACKEND_ECR_REPO:${{ steps.image-tag.outputs.tag }}"
+          echo "Frontend Task: ${{ steps.register-frontend.outputs.task_def_arn }}"
+          echo "Backend Task: ${{ steps.register-backend.outputs.task_def_arn }}"
+          echo "========================================"
+
+      # --------------------------------------------------
+      # 21. Failure diagnostics
+      # --------------------------------------------------
+      - name: ECS Failure Diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          echo "========================================"
+          echo "ECS DEPLOYMENT FAILURE DIAGNOSTICS"
+          echo "========================================"
+
+          for SERVICE_NAME in "$FRONTEND_SERVICE" "$BACKEND_SERVICE"; do
+            echo ""
+            echo "Service: ${SERVICE_NAME}"
+            echo "Recent ECS events:"
+
+            aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$SERVICE_NAME" \
+              --query 'services[0].events[:8].[createdAt,message]' \
+              --output table || true
+
+            echo ""
+            echo "Recent stopped tasks:"
+
+            TASKS=$(aws ecs list-tasks \
+              --cluster "$ECS_CLUSTER" \
+              --service-name "$SERVICE_NAME" \
+              --desired-status STOPPED \
+              --query 'taskArns[:3]' \
+              --output text || true)
+
+            if [[ -n "$TASKS" && "$TASKS" != "None" ]]; then
+              aws ecs describe-tasks \
+                --cluster "$ECS_CLUSTER" \
+                --tasks $TASKS \
+                --query 'tasks[*].[taskArn,lastStatus,stoppedReason,containers[*].reason]' \
+                --output table || true
+            fi
+          done
+
+          echo "Check CloudWatch logs for application-level errors."

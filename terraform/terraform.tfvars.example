@@ -1,0 +1,38 @@
+# Example Terraform Variables
+# Copy this file to terraform.tfvars and customize the values
+
+aws_region   = "us-east-1"
+project_name = "three-tier-app"
+environment  = "dev"
+
+# Network Configuration
+vpc_cidr                 = "10.0.0.0/16"
+availability_zones       = ["us-east-1a", "us-east-1b"]
+public_subnet_cidrs      = ["10.0.1.0/24", "10.0.2.0/24"]
+private_app_subnet_cidrs = ["10.0.11.0/24", "10.0.12.0/24"]
+private_db_subnet_cidrs  = ["10.0.21.0/24", "10.0.22.0/24"]
+
+# ECS Configuration
+frontend_container_port = 80
+backend_container_port  = 5000
+frontend_task_cpu       = 256
+frontend_task_memory    = 512
+backend_task_cpu        = 512
+backend_task_memory     = 1024
+frontend_desired_count  = 2
+backend_desired_count   = 2
+
+# RDS Configuration
+db_instance_class    = "db.t3.micro"
+db_allocated_storage = 20
+db_engine_version    = "8.0.35"
+db_name              = "taskmanager"
+db_username          = "admin"
+db_multi_az          = false
+
+# CloudWatch Configuration
+cpu_alarm_threshold = 70
+alarm_email         = "your-email@example.com"  # Change this to your email
+
+# Cost Optimization
+enable_nat_gateway = true  # Set to false to reduce costs (use VPC endpoints instead)

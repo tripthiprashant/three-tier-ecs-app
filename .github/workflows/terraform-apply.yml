@@ -1,0 +1,315 @@
+name: Terraform Apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type APPLY to confirm infrastructure deployment"
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terraform-production-apply
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+
+  EXPECTED_AWS_ACCOUNT_ID: "385723258875"
+
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  terraform-apply:
+    name: Apply Terraform Infrastructure
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    # Configure this GitHub Environment with required reviewers.
+    environment:
+      name: production
+
+    defaults:
+      run:
+        working-directory: ./terraform
+
+    steps:
+      # --------------------------------------------------
+      # 1. Validate manual confirmation and branch
+      # --------------------------------------------------
+      - name: Validate Confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ github.event.inputs.confirm }}" != "APPLY" ]]; then
+            echo "::error::Confirmation failed. Type APPLY to proceed."
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Terraform Apply can only run from the main branch."
+            exit 1
+          fi
+
+          echo "Confirmation and branch validation successful."
+
+      # --------------------------------------------------
+      # 2. Checkout repository
+      # --------------------------------------------------
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # 3. Validate required GitHub variables
+      # --------------------------------------------------
+      - name: Validate Configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AWS_REGION}" ]]; then
+            echo "::error::AWS_REGION GitHub variable is missing."
+            exit 1
+          fi
+
+          if [[ -z "${AWS_ROLE_ARN}" ]]; then
+            echo "::error::AWS_ROLE_ARN GitHub variable is missing."
+            exit 1
+          fi
+
+          echo "Configuration validation successful."
+
+      # --------------------------------------------------
+      # 4. Setup Terraform
+      # --------------------------------------------------
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Terraform Version
+        run: terraform version
+
+      # --------------------------------------------------
+      # 5. Configure AWS using OIDC
+      # --------------------------------------------------
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-TerraformApply
+          role-duration-seconds: 3600
+
+      # --------------------------------------------------
+      # 6. Verify AWS account
+      # --------------------------------------------------
+      - name: Verify AWS Identity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query Account \
+            --output text)
+
+          echo "Authenticated AWS account: ${ACTUAL_ACCOUNT_ID}"
+
+          if [[ "${ACTUAL_ACCOUNT_ID}" != "${EXPECTED_AWS_ACCOUNT_ID}" ]]; then
+            echo "::error::Unexpected AWS account. Expected ${EXPECTED_AWS_ACCOUNT_ID}, got ${ACTUAL_ACCOUNT_ID}."
+            exit 1
+          fi
+
+          echo "AWS account verification successful."
+
+      # --------------------------------------------------
+      # 7. Terraform formatting
+      # --------------------------------------------------
+      - name: Terraform Format Check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform fmt -check -recursive
+
+          echo "Terraform formatting check successful."
+
+      # --------------------------------------------------
+      # 8. Initialize Terraform
+      # --------------------------------------------------
+      - name: Terraform Init
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform init \
+            -input=false \
+            -lockfile=readonly
+
+          echo "Terraform initialization successful."
+
+      # --------------------------------------------------
+      # 9. Validate Terraform configuration
+      # --------------------------------------------------
+      - name: Terraform Validate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform validate
+
+          echo "Terraform validation successful."
+
+      # --------------------------------------------------
+      # 10. Create Terraform plan
+      # --------------------------------------------------
+      - name: Terraform Plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform plan \
+            -input=false \
+            -lock-timeout=5m \
+            -out=tfplan \
+            -no-color
+
+          echo "Terraform plan created successfully."
+
+      # --------------------------------------------------
+      # 11. Check plan for destructive changes
+      # --------------------------------------------------
+      - name: Protect Against Resource Deletion
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform show -json tfplan > tfplan.json
+
+          DELETE_COUNT=$(jq \
+            '[.resource_changes[]?
+              | select(.change.actions | index("delete"))]
+             | length' \
+            tfplan.json)
+
+          if [[ "${DELETE_COUNT}" -gt 0 ]]; then
+            echo "::error::Terraform plan contains resource deletion or replacement."
+            echo "::error::This workflow blocks destructive infrastructure changes."
+
+            jq -r '
+              .resource_changes[]?
+              | select(.change.actions | index("delete"))
+              | "Resource: \(.address) | Actions: \(.change.actions)"
+            ' tfplan.json
+
+            echo "::error::Review the plan and handle destructive changes through a separately reviewed process."
+            exit 1
+          fi
+
+          echo "No resource deletions or replacements detected."
+
+      # --------------------------------------------------
+      # 12. Display safe plan summary
+      # --------------------------------------------------
+      - name: Terraform Plan Summary
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform show -json tfplan > tfplan.json
+
+          jq -r '
+            [
+              .resource_changes[]?
+              | .change.actions
+              | if . == ["create"] then "create"
+                elif . == ["update"] then "update"
+                elif . == ["delete"] then "delete"
+                elif . == ["create", "delete"] then "replace"
+                elif . == ["delete", "create"] then "replace"
+                else "other"
+                end
+            ]
+            | group_by(.)
+            | map({(.[0]): length})
+            | add // {}
+          ' tfplan.json > plan-summary.json
+
+          echo "### Terraform Plan Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat plan-summary.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Destructive changes are blocked by this workflow." >> "$GITHUB_STEP_SUMMARY"
+
+      # --------------------------------------------------
+      # 13. Apply saved Terraform plan
+      # --------------------------------------------------
+      - name: Terraform Apply
+        id: apply
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform apply \
+            -input=false \
+            -lock-timeout=5m \
+            -no-color \
+            tfplan
+
+          echo "Terraform apply completed successfully."
+
+      # --------------------------------------------------
+      # 14. Display application URL
+      # --------------------------------------------------
+      - name: Display Deployment Information
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_URL=$(terraform output -raw application_url 2>/dev/null || true)
+          ECS_CLUSTER=$(terraform output -raw ecs_cluster_name 2>/dev/null || true)
+
+          echo "## Infrastructure Deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Status:** Terraform apply completed successfully" >> "$GITHUB_STEP_SUMMARY"
+          echo "**AWS Region:** ${AWS_REGION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**AWS Account:** ${EXPECTED_AWS_ACCOUNT_ID}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Commit:** ${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -n "${ECS_CLUSTER}" ]]; then
+            echo "**ECS Cluster:** ${ECS_CLUSTER}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ -n "${APP_URL}" ]]; then
+            echo "**Application URL:** ${APP_URL}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo ""
+          echo "Infrastructure deployment completed."
+
+          if [[ -n "${APP_URL}" ]]; then
+            echo "Application URL: ${APP_URL}"
+          fi
+
+      # --------------------------------------------------
+      # 15. Failure notification
+      # --------------------------------------------------
+      - name: Notify on Failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "::error::Terraform apply failed. Review the failed step and Terraform logs."
+          echo "Check the AWS account, OIDC permissions, Terraform state, and resource errors."
+          exit 1
