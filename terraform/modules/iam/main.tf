@@ -1,6 +1,10 @@
-# IAM Roles and Policies
-
 data "aws_caller_identity" "current" {}
+
+# Reuse the existing GitHub OIDC provider.
+# This module does NOT create or destroy the provider.
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
+}
 
 # ECS Task Execution Role
 resource "aws_iam_role" "ecs_task_execution" {
@@ -24,13 +28,13 @@ resource "aws_iam_role" "ecs_task_execution" {
   }
 }
 
-# Attach AWS managed policy for ECS task execution
+# ECS Task Execution Policy
 resource "aws_iam_role_policy_attachment" "ecs_task_execution_policy" {
   role       = aws_iam_role.ecs_task_execution.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# Custom policy for ECR access
+# ECS ECR and CloudWatch Logs Access
 resource "aws_iam_role_policy" "ecs_ecr_access" {
   name_prefix = "${var.project_name}-${var.environment}-ecr-access-"
   role        = aws_iam_role.ecs_task_execution.id
@@ -61,7 +65,7 @@ resource "aws_iam_role_policy" "ecs_ecr_access" {
   })
 }
 
-# ECS Task Role (for application-level AWS API access)
+# ECS Task Role
 resource "aws_iam_role" "ecs_task" {
   name_prefix = "${var.project_name}-${var.environment}-ecs-task-"
 
@@ -83,7 +87,7 @@ resource "aws_iam_role" "ecs_task" {
   }
 }
 
-# Backend task role policy for Secrets Manager access
+# Backend Secrets Manager Access
 resource "aws_iam_role_policy" "backend_secrets_access" {
   name_prefix = "${var.project_name}-${var.environment}-secrets-access-"
   role        = aws_iam_role.ecs_task.id
@@ -103,25 +107,7 @@ resource "aws_iam_role_policy" "backend_secrets_access" {
   })
 }
 
-# GitHub OIDC Provider (for CI/CD)
-resource "aws_iam_openid_connect_provider" "github" {
-  url = "https://token.actions.githubusercontent.com"
-
-  client_id_list = [
-    "sts.amazonaws.com"
-  ]
-
-  thumbprint_list = [
-    "6938fd4d98bab03faadb97b34396831e3780aea1",
-    "1c58a3a8518e8759bf075b76b750d4f2df264fcd"
-  ]
-
-  tags = {
-    Name = "${var.project_name}-${var.environment}-github-oidc"
-  }
-}
-
-# GitHub Actions Role
+# GitHub Actions IAM Role
 resource "aws_iam_role" "github_actions" {
   name_prefix = "${var.project_name}-${var.environment}-github-actions-"
 
@@ -131,13 +117,15 @@ resource "aws_iam_role" "github_actions" {
       {
         Effect = "Allow"
         Principal = {
-          Federated = aws_iam_openid_connect_provider.github.arn
+          Federated = data.aws_iam_openid_connect_provider.github.arn
         }
         Action = "sts:AssumeRoleWithWebIdentity"
+
         Condition = {
           StringEquals = {
             "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
           }
+
           StringLike = {
             "token.actions.githubusercontent.com:sub" = "repo:*:ref:refs/heads/main"
           }
@@ -151,7 +139,7 @@ resource "aws_iam_role" "github_actions" {
   }
 }
 
-# GitHub Actions Policy
+# GitHub Actions ECR, ECS, IAM PassRole and Logs Policy
 resource "aws_iam_role_policy" "github_actions_policy" {
   name_prefix = "${var.project_name}-${var.environment}-github-actions-"
   role        = aws_iam_role.github_actions.id

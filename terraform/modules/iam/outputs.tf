@@ -1,5 +1,4 @@
-# IAM Module Outputs
-
+# IAM Module Outpu
 output "ecs_task_execution_role_arn" {
   description = "ECS task execution role ARN"
   value       = aws_iam_role.ecs_task_execution.arn
@@ -16,6 +15,6 @@ output "github_actions_role_arn" {
 }
 
 output "github_oidc_provider_arn" {
-  description = "GitHub OIDC provider ARN"
-  value       = aws_iam_openid_connect_provider.github.arn
+  description = "Existing GitHub OIDC provider ARN"
+  value       = data.aws_iam_openid_connect_provider.github.arn
 }
