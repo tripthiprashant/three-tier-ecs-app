@@ -19,6 +19,7 @@ jobs:
 
     steps:
       - name: Validate Confirmation
+        shell: bash
         run: |
           if [ "${{ github.event.inputs.confirm }}" != "DESTROY" ]; then
             echo "::error::Confirmation failed. Please type DESTROY to proceed."
@@ -27,9 +28,9 @@ jobs:
 
       - name: Display Warning
         run: |
-          echo "::warning::⚠️  DESTRUCTIVE OPERATION ⚠️"
-          echo "::warning::This will permanently delete all infrastructure resources."
-          echo "::warning::RDS database and all data will be lost."
+          echo "::warning::DESTRUCTIVE OPERATION"
+          echo "::warning::This will permanently delete infrastructure resources."
+          echo "::warning::The RDS database and its data may be permanently lost."
           echo "::warning::This action cannot be undone."
 
       - name: Checkout Repository
@@ -38,7 +39,10 @@ jobs:
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: 1.6.0
+          terraform_version: "1.17.1"
+
+      - name: Verify Terraform Version
+        run: terraform version
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -51,6 +55,10 @@ jobs:
         working-directory: terraform
         run: terraform init
 
+      - name: Terraform Validate
+        working-directory: terraform
+        run: terraform validate
+
       - name: Terraform Plan Destroy
         working-directory: terraform
         run: terraform plan -destroy -out=destroy.tfplan -no-color
@@ -60,39 +68,38 @@ jobs:
         run: terraform apply -auto-approve destroy.tfplan
 
       - name: Verify Destruction
+        working-directory: terraform
         run: |
-          echo "✓ Infrastructure destruction completed!"
+          echo "Terraform destruction completed!"
           echo ""
-          echo "The following resources have been deleted:"
-          echo "  - VPC and all networking components"
+          echo "Terraform has removed the resources tracked in its state."
+          echo ""
+          echo "Resources may include:"
+          echo "  - VPC and networking components"
           echo "  - ECS cluster and services"
           echo "  - Application Load Balancer"
-          echo "  - RDS MySQL database (data permanently lost)"
+          echo "  - RDS database"
           echo "  - CloudWatch log groups and alarms"
           echo "  - SNS topic and subscriptions"
+          echo "  - ECR repositories and images"
           echo ""
-          echo "Resources preserved:"
-          echo "  - S3 Terraform state bucket"
-          echo "  - ECR repositories (may need manual cleanup)"
+          echo "The S3 Terraform state bucket is managed separately"
+          echo "and should be preserved."
 
       - name: Cleanup Instructions
         run: |
           echo ""
-          echo "Manual cleanup steps (if needed):"
+          echo "If ECR repositories remain, check them with:"
+          echo "aws ecr describe-repositories --region us-east-1"
           echo ""
-          echo "1. Delete ECR images:"
-          echo "   aws ecr batch-delete-image --repository-name REPO_NAME --image-ids imageTag=TAG"
+          echo "To delete a remaining ECR repository and its images:"
+          echo "aws ecr delete-repository --repository-name REPO_NAME --force --region us-east-1"
           echo ""
-          echo "2. Delete ECR repositories:"
-          echo "   aws ecr delete-repository --repository-name REPO_NAME --force"
-          echo ""
-          echo "3. Empty and delete S3 state bucket:"
-          echo "   aws s3 rm s3://BUCKET_NAME --recursive"
-          echo "   aws s3api delete-bucket --bucket BUCKET_NAME"
+          echo "Do not delete the S3 Terraform state bucket unless"
+          echo "you intentionally want to remove the Terraform state."
 
       - name: Notify on Failure
         if: failure()
         run: |
           echo "::error::Terraform destroy failed. Please check the logs above."
           echo "::error::Some resources may still exist. Manual cleanup may be required."
-          exit 1
