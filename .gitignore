@@ -53,3 +53,7 @@ aws-credentials.json
 # Secrets
 secrets.json
 *.secret
+
+
+# Ignore all Markdown files
+*.md
