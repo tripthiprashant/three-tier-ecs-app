@@ -78,7 +78,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ./app/frontend
-          file: ./app/frontend/dockerfile
+          file: ./app/frontend/Dockerfile
           push: true
 
           tags: |
